@@ -355,6 +355,9 @@ class MediaFile
           p.picture if p
         end
       end
+    when :wav
+      info "Cover art is not supported for wav files.  Not adding cover art from '#{@cover}' for '#{@source}'."
+      false
     else
       error "Unsupported file type '#{@type}'.  Not adding cover art from '#{@cover}' for '#{@source}'."
       false
