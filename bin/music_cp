@@ -5,6 +5,7 @@
 require 'optparse'
 require 'mediafile'
 require 'English'
+require 'etc'
 
 def die(msg)
   abort "#{$PROGRAM_NAME}: #{msg}"
@@ -21,7 +22,8 @@ dest = '.'
 verbose = false
 debug = false
 progress = true
-count = (`grep -c '^processor' /proc/cpuinfo`.strip.to_i / 2) | 1
+reserved = (Etc.nprocessors / 4).clamp(1, 4)
+count = [Etc.nprocessors - reserved, 1].max
 transcode = { flac: :mp3, wav: :mp3 }
 exclude_patterns = []
 album_artist = nil
