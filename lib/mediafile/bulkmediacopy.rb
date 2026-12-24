@@ -47,7 +47,6 @@ class BulkMediaCopy
     @album_artist       = album_artist
     @work               = get_work(source)
     @transcode          = transcode
-    @count              = 0
     @copied             = 0
     @skipped            = 0
     @failed             = []
@@ -61,17 +60,14 @@ class BulkMediaCopy
     debug "Call run with max => '#{max}'"
     plan(max)
     @width = [@work.count.to_s.size, 2].max
-    puts "%#{@width + 8}s, %#{@width + 8}s,%#{@width + 9}s :: Mode" % [
-      "Remaining",
-      "Workers",
-      "Complete"
-    ]
-    puts "%#{@width}d ( 100%%), %#{@width}d (%4.1f%%), %#{@width}d ( 0.0%%) :: *wait*" % [
-      @work.count,
-      0,
-      0,
-      0
-    ]
+    @queued = @work.count
+    @active = 0
+    @done = 0
+    if @progress
+      cell = "%#{@width + 9}s"
+      puts "#{cell}, #{cell}, #{cell} :: Mode" % %w[Queued Active Done]
+      puts "#{progress_counts} :: *wait*"
+    end
     parallel_each(@work, max) { |mediafile| copy mediafile }
     duration = Time.new - start
     puts "Copied #{@copied} files in #{ "%d:%d:%d:%d" % duration.to_duration} " +
@@ -124,7 +120,10 @@ class BulkMediaCopy
   # Decide what to copy and where, before copying anything, so the result
   # does not depend on thread timing or the order files are listed in.
   def plan(max)
-    info("Reading tags and fingerprints for #{@work.count} files.")
+    start = Time.new
+    threads = [[max, @work.count].min, 1].max
+    puts "Planning #{@work.count} files on #{threads} #{threads == 1 ? 'thread' : 'threads'}: " \
+         'reading tags and audio fingerprints.'
     parallel_each(@work, max) do |mediafile|
       mediafile.fingerprint
       dest(mediafile)
@@ -135,6 +134,21 @@ class BulkMediaCopy
     unique = remove_duplicates(@work - @failed.map(&:first))
     resolve_collisions(unique, max)
     @work = unique.sort_by(&:source)
+    puts plan_summary(Time.new - start)
+  end
+
+  # e.g. "Planning complete in 0.4s: 3 to copy, 1 already at the
+  # destination, 1 duplicate, 1 renamed, 1 failed."
+  def plan_summary(seconds)
+    existing = @work.count { |mediafile| File.exist?(dest(mediafile)) }
+    duplicates = @duplicates.sum { |_key, group| group.size - 1 }
+    renamed = @collisions.sum { |_path, c| c.renamed.size }
+    parts = ["#{@work.count - existing} to copy"]
+    parts << "#{existing} already at the destination" if existing.positive?
+    parts << "#{duplicates} #{duplicates == 1 ? 'duplicate' : 'duplicates'}" if duplicates.positive?
+    parts << "#{renamed} renamed" if renamed.positive?
+    parts << "#{@failed.size} failed" if @failed.any?
+    format('Planning complete in %.1fs: %s.', seconds, parts.join(', '))
   end
 
   # Sources with the same audio and the same destination are copied once,
@@ -197,48 +211,57 @@ class BulkMediaCopy
   end
 
   def copy(mediafile)
-    lock {
-      @count += 1
-      if @progress
-        left  = @work.count - @count
-        left_perc = left == 0 ? left : left.to_f / @work.count * 100
-        cur = @threads ? @threads.count(&:alive?) : 1
-        cur_perc = cur == 0 ? cur : cur.to_f / @work.count * 100
-        c = cur_perc == 100
-        finished = @count.to_f / @work.count * 100
-        f = @count == @work.count
-        action = case
-                 when File.exist?(dest(mediafile))
-                   'target already exists'
-                 when @transcode[mediafile.type]
-                   'transcode'
-                 else
-                   'copy'
-                 end
-        print "%#{@width}d (%4.1f%%), %#{@width}d (%4.#{c ? 0 : 1}f%%), " \
-          "%#{@width}d (%4.#{f ? 0 : 1}f%%) :: *%-s*\n    source file => %-s\n    " \
-          "destination => %-s\n" % [
-            left,
-            left_perc,
-            cur,
-            cur_perc,
-            @count,
-            finished,
-            action,
-            (mediafile.source),
-            dest(mediafile)
-        ]
-      end
-      debug "#{mediafile.type} == #{@transcode[mediafile.type]}"
-    }
+    started = Time.new
+    progress_start(mediafile)
     mediafile.copy transcode_table: @transcode
-    lock { mediafile.disposition == 'pending' ? @skipped += 1 : @copied += 1 }
+    status = mediafile.disposition == 'pending' ? 'skipped' : 'done'
+    lock { status == 'done' ? @copied += 1 : @skipped += 1 }
     true
   rescue StandardError => e
     # Record the failure and carry on with the other files; run lists
     # every failure at the end.
     record_failure(mediafile, e)
     false
+  ensure
+    progress_finish(mediafile, status || 'failed', Time.new - started)
+  end
+
+  # "Queued, Active, Done" counts, each with its share of all the files.
+  # Queued + Active + Done is always the number of files.
+  def progress_counts
+    total = [@work.count, 1].max
+    [@queued, @active, @done].map do |n|
+      "%#{@width}d (%5.1f%%)" % [n, 100.0 * n / total]
+    end.join(', ')
+  end
+
+  def progress_start(mediafile)
+    lock {
+      @queued -= 1
+      @active += 1
+      debug "#{mediafile.type} == #{@transcode[mediafile.type]}"
+      next unless @progress
+      action = if File.exist?(dest(mediafile))
+                 'target already exists'
+               elsif @transcode[mediafile.type]
+                 'transcode'
+               else
+                 'copy'
+               end
+      puts "#{progress_counts} :: *#{action}*\n" \
+           "    source file => #{mediafile.source}\n" \
+           "    destination => #{dest(mediafile)}"
+    }
+  end
+
+  def progress_finish(mediafile, status, seconds)
+    lock {
+      @active -= 1
+      @done += 1
+      next unless @progress
+      puts "#{progress_counts} :: *#{status}* in #{format('%.1f', seconds)}s\n" \
+           "    source file => #{mediafile.source}"
+    }
   end
 
   def record_failure(mediafile, e)

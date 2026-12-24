@@ -58,6 +58,54 @@ class TestBulkMediaCopy < MediaFileTest
     assert_includes out, 'destination =>'
   end
 
+  STARTS = %w[transcode copy].freeze
+  FINISHES = %w[done failed skipped].freeze
+
+  # [queued, active, done, mode] for every progress row.
+  def progress_rows(out)
+    out.scan(/^ *(\d+) \( *[\d.]+%\), +(\d+) \( *[\d.]+%\), +(\d+) \( *[\d.]+%\) :: \*([^*]+)\*/)
+       .map { |q, a, d, mode| [q.to_i, a.to_i, d.to_i, mode] }
+  end
+
+  def test_progress_counts_add_up_and_done_means_finished
+    files = Fixtures::TONES.map { |t| fixture("#{t}.flac") } + [fixture('plain.wav'), fixture('corrupt.flac')]
+    out = quietly { bulk(files, progress: true, transcode: { flac: :mp3, wav: :mp3 }).run(3) }
+    rows = progress_rows(out)
+    total = files.size
+
+    assert_equal [total, 0, 0, 'wait'], rows.first
+    rows.each { |q, a, d, _mode| assert_equal total, q + a + d, rows.inspect }
+    assert(rows.all? { |_q, a, _d, _m| a <= 3 }, 'never more active than threads')
+    starts = rows.count { |*, mode| STARTS.include?(mode) }
+    finishes = rows.count { |*, mode| FINISHES.include?(mode) }
+    assert_equal total, starts
+    assert_equal total, finishes
+    assert_equal [0, 0, total], rows.last.first(3)
+    assert_equal(1, rows.count { |*, mode| mode == 'failed' })
+    # Done goes up by one exactly when a file finishes.
+    rows.each_cons(2) do |(_, _, d1, _), (_, _, d2, mode)|
+      assert_equal(FINISHES.include?(mode) ? d1 + 1 : d1, d2)
+    end
+  end
+
+  def test_progress_marks_files_already_there_as_skipped
+    quietly { bulk([fixture('tagged.flac')]).run(1) }
+    out = quietly { bulk([fixture('tagged.flac')], progress: true).run(1) }
+    modes = progress_rows(out).map(&:last)
+    assert_equal ['wait', 'target already exists', 'skipped'], modes
+  end
+
+  def test_finish_rows_show_the_time_taken
+    out = quietly { bulk([fixture('tagged.flac')], progress: true).run(1) }
+    assert_match(/:: \*done\* in \d+\.\ds\n    source file => .*tagged\.flac$/, out)
+  end
+
+  def test_no_progress_rows_without_progress
+    out = quietly { bulk([fixture('tagged.flac')]).run(1) }
+    assert_empty progress_rows(out)
+    refute_includes out, 'Queued'
+  end
+
   def test_progress_shows_transcode
     out = quietly { bulk([fixture('tagged.flac')], progress: true, transcode: { flac: :mp3 }).run(1) }
     assert_match(/\*transcode\*/, out)
@@ -111,6 +159,23 @@ class TestBulkMediaCopy < MediaFileTest
       assert_match(/Copied 2 files/, out)
       assert_match(/1 files failed to transfer:\n  #{Regexp.escape(bad)}: Permission denied/, out)
     end
+  end
+
+  def test_planning_start_and_end_are_reported
+    out = quietly { bulk([fixture('tagged.flac')]).run(4) }
+    assert_match(/^Planning 1 files on 1 thread: reading tags and audio fingerprints\.$/, out)
+    assert_match(/^Planning complete in \d+\.\ds: 1 to copy\.$/, out)
+    assert_operator out.index('Planning complete'), :<, out.index('Copied')
+  end
+
+  def test_planning_summary_counts_what_it_found
+    tones = Fixtures::TONES.first(2).map { |t| fixture("#{t}.flac") } # renamed
+    dupes = [fixture('single_disc.flac', as: 'x.flac'), fixture('single_disc.flac', as: 'y.flac')]
+    files = tones + dupes + [fixture('corrupt.flac', as: 'zz.flac'), unreadable_fixture('plain.wav')]
+    quietly { bulk([fixture('tagged.mp3')]).run(1) } # already there
+    out = quietly { bulk(files + [File.join(@src, 'tagged.mp3')]).run(3) }
+    assert_match(/^Planning 7 files on 3 threads: /, out)
+    assert_match(/^Planning complete in \d+\.\ds: 4 to copy, 1 already at the destination, 1 duplicate, 1 renamed, 1 failed\.$/, out)
   end
 
   def test_run_returns_true_when_everything_copies
