@@ -89,10 +89,13 @@ class MediaFile
       FileUtils.cp(@source, temp_dest)
       @disposition = 'copied'
     end
-    set_album_artist(temp_dest)
-    set_comment_and_title(temp_dest)
-    set_cover_art(temp_dest)
-    SourceTag.write(temp_dest, fingerprint)
+    # Warnings about the temp file are about the file it becomes.
+    TagLibWarnings.describe(temp_dest, "#{destination} (from #{@source})") do
+      set_album_artist(temp_dest)
+      set_comment_and_title(temp_dest)
+      set_cover_art(temp_dest)
+      SourceTag.write(temp_dest, fingerprint)
+    end
     FileUtils.mv temp_dest, destination
   ensure
     FileUtils.rm_f temp_dest

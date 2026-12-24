@@ -102,7 +102,8 @@ class TestFingerprint < MediaFileTest
     assert_equal Digest::MD5.file(corrupt).hexdigest, FP.of(corrupt)
     junk = File.join(@src, 'junk.mp3')
     File.binwrite(junk, 'not audio' * 100)
-    assert_equal Digest::MD5.file(junk).hexdigest, FP.of(junk)
+    _out, err = capture_io { assert_equal Digest::MD5.file(junk).hexdigest, FP.of(junk) }
+    assert_match(/TagLib warning for #{Regexp.escape(junk)}: /, err)
     m4a = File.join(@src, 'junk.m4a')
     File.binwrite(m4a, "\x00\x00\x00\x08free" + ('x' * 50))
     assert_equal Digest::MD5.file(m4a).hexdigest, FP.of(m4a)

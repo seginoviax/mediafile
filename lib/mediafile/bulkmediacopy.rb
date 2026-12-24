@@ -58,6 +58,7 @@ class BulkMediaCopy
   def run(max=4)
     start = Time.new
     debug "Call run with max => '#{max}'"
+    first_warning = TagLibWarnings.warnings.size
     plan(max)
     @width = [@work.count.to_s.size, 2].max
     @queued = @work.count
@@ -76,6 +77,7 @@ class BulkMediaCopy
     report_duplicates
     report_collisions
     report_failures
+    report_taglib_warnings(TagLibWarnings.warnings.drop(first_warning))
     @failed.empty?
   end
 
@@ -295,6 +297,16 @@ class BulkMediaCopy
       c.renamed.each { |mediafile| puts "    renamed: #{mediafile.source} => #{dest(mediafile)}" }
     end
     puts
+  end
+
+  def report_taglib_warnings(warnings)
+    return if warnings.empty?
+    by_file = warnings.group_by(&:first)
+    puts "TagLib warnings for #{by_file.size} #{by_file.size == 1 ? 'file' : 'files'}:"
+    by_file.each do |path, list|
+      puts "  #{path}:"
+      list.each { |_path, message| puts "    #{message}" }
+    end
   end
 
   def report_failures

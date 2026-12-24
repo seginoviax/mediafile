@@ -138,6 +138,11 @@ music_cp -f ~/Downloads/soundtrack --set-aa "Various Artists" -d ~/Music
   embedded front cover, unless the destination already has one.
 - **Failures don't stop the run.** Files that can't be read, copied or
   transcoded are listed at the end, and `music_cp` exits with status 1.
+- **TagLib warnings name their file.** Warnings from the TagLib library, such
+  as `FLAC::File::scan() -- First block should be the stream_info metadata`,
+  are printed as `TagLib warning for <file>: <message>`, once per file, and
+  listed again at the end of the run. Warnings about a copy name the
+  destination and its source.
 
 ## Library usage
 

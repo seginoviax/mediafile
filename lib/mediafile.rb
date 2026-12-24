@@ -43,11 +43,12 @@ module MediaFile
   MD5SUM = find_executable('md5sum')
   HEAD = find_executable('head')
 
-  private
-
   # One reentrant lock shared by every MediaFile and BulkMediaCopy, so
   # output and shared state stay consistent when copying with threads.
-  @@lock = Monitor.new
+  # TagLib calls take it too (see TagLibWarnings).
+  LOCK = Monitor.new
+
+  private
 
   def safe_print(message = '')
     lock {
@@ -56,7 +57,7 @@ module MediaFile
   end
 
   def lock(&)
-    @@lock.synchronize(&)
+    LOCK.synchronize(&)
   end
 
   def debug(msg = '')
@@ -72,3 +73,5 @@ module MediaFile
   end
 
 end
+
+require 'mediafile/taglib_warnings'
