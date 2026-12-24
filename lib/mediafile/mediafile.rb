@@ -29,8 +29,25 @@ class MediaFile
     @disposition = 'pending'
   end
 
+  # MD5 of the whole source file, tags included, as lowercase hex.
   def source_md5
-    @source_md5 ||= Digest::MD5.hexdigest( File.read(@source) )
+    @source_md5 ||= Fingerprint.whole_file(@source)
+  end
+
+  # MD5 of the source's audio data only, so retagging does not change it.
+  # See Fingerprint.
+  def fingerprint
+    @fingerprint ||= Fingerprint.of(@source, @type)
+  end
+
+  # Text added to the end of the file name, before the extension. Used to
+  # tell apart different files that would otherwise get the same name.
+  attr_reader :name_suffix
+
+  def name_suffix=(suffix)
+    @name_suffix = suffix
+    @newname = nil
+    @destinations.clear
   end
 
   def out_path(base_dir: @base_dir, transcode_table: {})
@@ -58,13 +75,6 @@ class MediaFile
     }
     return if @noop
 
-    unless check_transfer(temp_dest)
-      error "Another file is already getting " +
-            (transcode_table.has_key?(@type) ? 'transcoded' : 'copied') + 
-            "to the same destination path!"
-      error "This file: #{@source} => #{temp_dest}"
-      return
-    end
     really_copy(temp_dest, destination, transcode_table)
   end
 
@@ -82,23 +92,26 @@ class MediaFile
     set_album_artist(temp_dest)
     set_comment_and_title(temp_dest)
     set_cover_art(temp_dest)
+    SourceTag.write(temp_dest, fingerprint)
     FileUtils.mv temp_dest, destination
   ensure
     FileUtils.rm_f temp_dest
   end
+  private :really_copy
 
   def to_s
     "#{@source}"
   end
 
+  # Define private readers that load the tags on first use.
   def self.tags(*args)
-    private
     args.each do |arg|
       define_method arg do
         read_tags
         instance_variable_get "@#{arg}"
       end
     end
+    private(*args)
   end
 
   private
@@ -127,7 +140,7 @@ class MediaFile
     @comment += "\nTranscoded by MediaFile on #{Time.now}"
     encoder = case to
               when :flac
-                %W{flac -7 -V -s -o #{destination}} +
+                %W{flac -7 -V -s -f -o #{destination}} +
                   (@artist ?  ["-T", "artist=#{@artist}"]       : [] ) +
                   (@title  ?  ["-T", "title=#{@title}"]         : [] ) +
                   (@album  ?  ["-T", "album=#{@album}"]         : [] ) +
@@ -254,7 +267,7 @@ class MediaFile
         clean_string(@title)
       else
         clean_string(@name)
-      end
+      end + @name_suffix.to_s
     )
   end
 
@@ -276,7 +289,7 @@ class MediaFile
       }.join('-')
     }.join('_').gsub(
       /^[.]/, ''
-    ).squeeze('_')
+    ).squeeze('_').gsub(/\A_+|_+\z/, '')
     t = "UNKNOWN" if t == ""
     debug("clean_string: '#{my_string} => '#{t}'")
     t

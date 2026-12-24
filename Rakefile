@@ -1,10 +1,13 @@
-# require "bundler/gem_tasks"
-# require "rspec/core/rake_task"
+require 'rake/testtask'
 
-# RSpec::Core::RakeTask.new
+Rake::TestTask.new(:test) do |t|
+  t.description = 'Run the test suite (needs ffmpeg, flac, lame and sox)'
+  t.libs << 'test'
+  t.test_files = FileList['test/test_*.rb'] - ['test/test_helper.rb']
+  t.warning = false
+end
 
-task default: :rubocop
-# task :test => :spec
+task default: %i[rubocop test]
 
 lib = File.expand_path('../lib/', __FILE__)
 $LOAD_PATH.unshift lib unless $LOAD_PATH.include?(lib)

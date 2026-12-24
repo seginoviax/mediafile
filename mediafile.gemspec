@@ -16,6 +16,7 @@ Gem::Specification.new do |s|
 
   s.add_dependency 'taglib-ruby', '~> 2' #, '~> 0.6', '>= 0.6.0'
 
+  s.add_development_dependency 'minitest', '~> 6.0'
   s.add_development_dependency 'rake', '~> 13.2'
   s.add_development_dependency 'rubocop', '~> 1.80'
   s.add_development_dependency 'rubocop-performance', '~> 1.26'

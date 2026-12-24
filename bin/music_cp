@@ -170,6 +170,9 @@ copier = MediaFile::BulkMediaCopy.new(
   album_artist: album_artist
 )
 
-copier.run count
-
-puts 'Complete.'
+if copier.run(count)
+  puts 'Complete.'
+else
+  puts 'Complete, with errors.'
+  exit 1
+end

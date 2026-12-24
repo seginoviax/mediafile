@@ -4,6 +4,21 @@ require 'mediafile'
 module MediaFile;
 class BulkMediaCopy
   include ::MediaFile
+
+  # Sources with different audio that would be copied to the same path.
+  # kept is the MediaFile that keeps the plain name, or nil when the file
+  # already at that path came from audio outside this run. renamed are the
+  # MediaFiles given a suffix made from their audio fingerprint.
+  Collision = Struct.new(:path, :kept, :renamed)
+
+  # Hex digits of the fingerprint used to rename a colliding file.
+  SUFFIX_LENGTH = 8
+
+  # [MediaFile, exception] pairs for files that could not be copied.
+  attr_reader :failed
+  # Destination path => Collision, filled in by #run.
+  attr_reader :collisions
+
   def initialize(source,
                  album_artist: nil,
                  destination_root: ".",
@@ -23,23 +38,29 @@ class BulkMediaCopy
               'Should be String or Array.'
       end
 
-    @copies             = Hash.new { |h,k| h[k] = [] }
+    @duplicates         = {}
+    @collisions         = {}
     @destination_root   = destination_root
     @verbose            = verbose
     @debug              = debug
     @progress           = progress
     @album_artist       = album_artist
     @work               = get_work(source)
-    @width              = [@work.count.to_s.size, 2].max
-    @name_width         = @work.max{ |a,b| a.name.size <=> b.name.size }.name.size
     @transcode          = transcode
     @count              = 0
+    @copied             = 0
+    @skipped            = 0
     @failed             = []
   end
 
+  # Work out every destination, then copy every file, using up to max
+  # threads for both. Returns true if every file was copied, false if any
+  # failed (see #failed).
   def run(max=4)
     start = Time.new
     debug "Call run with max => '#{max}'"
+    plan(max)
+    @width = [@work.count.to_s.size, 2].max
     puts "%#{@width + 8}s, %#{@width + 8}s,%#{@width + 9}s :: Mode" % [
       "Remaining",
       "Workers",
@@ -51,29 +72,15 @@ class BulkMediaCopy
       0,
       0
     ]
-    max > 1 ? mcopy(max) : scopy
-    stop = Time.new
-    duration = stop - start
-    puts "Copied #{@count} files in #{ "%d:%d:%d:%d" % duration.to_duration} " +
-      ("(~%.2f songs/second)." % [(@count/duration)])
-    dupes = @copies.select{ |_k,a| a.size > 1 }
-    if dupes.any?
-      msg = "*** Same file with multiple names detected ***"
-      puts
-      puts msg
-      puts "=" * msg.size
-      dupes.each do |k,v|
-        puts "#{k}:"
-        v.each do |a|
-          puts "    #{a}"
-        end
-      end
-      puts
-    end
-    if @failed.any?
-      puts "Some files failed to transfer."
-      @failed.each { |f| puts f }
-    end
+    parallel_each(@work, max) { |mediafile| copy mediafile }
+    duration = Time.new - start
+    puts "Copied #{@copied} files in #{ "%d:%d:%d:%d" % duration.to_duration} " +
+      ("(~%.2f songs/second)." % [(@copied/duration)]) +
+      (@skipped > 0 ? " #{@skipped} already at the destination." : '')
+    report_duplicates
+    report_collisions
+    report_failures
+    @failed.empty?
   end
 
   private
@@ -90,34 +97,107 @@ class BulkMediaCopy
     }
   end
 
-  def mcopy(max)
-    raise "Argument must repond to :times" unless max.respond_to? :times
-    raise "I haven't any work..." unless @work
-    initialize_threads(max)
+  def dest(mediafile)
+    mediafile.out_path(transcode_table: @transcode)
+  end
+
+  # Run the block for each item, on up to max threads.
+  def parallel_each(items, max)
+    @threads = nil
+    if max <= 1 || items.size <= 1
+      items.each { |item| yield item }
+      return
+    end
     queue = Queue.new
-    @work.each { |s| queue << s }
-    @threads = []
-    max.times do
-      @threads << Thread.new do
-        while ( s = queue.pop(true) rescue nil)
-          copy s
+    items.each { |item| queue << item }
+    queue.close
+    @threads = Array.new([max, items.size].min) do
+      Thread.new do
+        while (item = queue.pop)
+          yield item
         end
       end
     end
-    @threads.each { |t| t.join }
-    cleanup
+    @threads.each(&:join)
   end
 
-  def scopy
-    raise "I haven't any work..." unless @work
-    @work.each do |f|
-      copy f
+  # Decide what to copy and where, before copying anything, so the result
+  # does not depend on thread timing or the order files are listed in.
+  def plan(max)
+    info("Reading tags and fingerprints for #{@work.count} files.")
+    parallel_each(@work, max) do |mediafile|
+      mediafile.fingerprint
+      dest(mediafile)
+    rescue StandardError => e
+      # e.g. an unreadable file.
+      record_failure(mediafile, e)
+    end
+    unique = remove_duplicates(@work - @failed.map(&:first))
+    resolve_collisions(unique, max)
+    @work = unique.sort_by(&:source)
+  end
+
+  # Sources with the same audio and the same destination are copied once,
+  # from the first source path. The same audio under different tags (the
+  # same track on an album and on a compilation, say) is copied to each
+  # destination.
+  def remove_duplicates(files)
+    files.group_by { |mediafile| [mediafile.fingerprint, dest(mediafile)] }.map do |key, group|
+      group = group.sort_by(&:source)
+      @duplicates[key] = group if group.size > 1
+      group.first
+    end
+  end
+
+  # Different audio that maps to the same path: one keeps the plain name
+  # and the rest get "~" and the start of their fingerprint added.
+  def resolve_collisions(files, max)
+    groups = files.group_by { |mediafile| dest(mediafile) }
+    existing = {}
+    paths = groups.keys.select { |path| File.exist?(path) }
+    parallel_each(paths, max) do |path|
+      found = existing_source(path)
+      lock { existing[path] = found }
+    end
+    groups.each do |path, group|
+      group = group.sort_by(&:fingerprint)
+      kept = keeper(group, existing[path])
+      renamed = group - [kept]
+      next if renamed.empty?
+      renamed.each { |mediafile| mediafile.name_suffix = "~#{mediafile.fingerprint[0, SUFFIX_LENGTH]}" }
+      @collisions[path] = Collision.new(path, kept, renamed)
+    end
+  end
+
+  # What made the file already at path: [:md5, fingerprint] from its tag,
+  # [:source, path] from the comment of older outputs, or :unknown.
+  def existing_source(path)
+    md5 = SourceTag.read(path)
+    return [:md5, md5] if md5
+    source = SourceTag.read_comment_source(path)
+    source ? [:source, source] : :unknown
+  rescue StandardError => e
+    debug("Could not read tags from #{path}: #{e}")
+    :unknown
+  end
+
+  # The file in group that keeps the plain name, or nil if none does.
+  def keeper(group, existing)
+    case existing
+    in [:md5, md5]
+      # The file there now came from one of these sources, or none of them.
+      group.find { |mediafile| mediafile.fingerprint == md5 }
+    in [:source, source]
+      group.find { |mediafile| mediafile.source == source } || group.first
+    else
+      # Nothing there, or no record of where it came from: assume, as
+      # before, that it is the first file's.
+      group.first
     end
   end
 
   def copy(mediafile)
-    check = lock {
-      return false unless copy_check?(mediafile)
+    lock {
       @count += 1
       if @progress
         left  = @work.count - @count
@@ -128,7 +208,7 @@ class BulkMediaCopy
         finished = @count.to_f / @work.count * 100
         f = @count == @work.count
         action = case
-                 when File.exist?(mediafile.out_path(transcode_table: @transcode))
+                 when File.exist?(dest(mediafile))
                    'target already exists'
                  when @transcode[mediafile.type]
                    'transcode'
@@ -146,40 +226,61 @@ class BulkMediaCopy
             finished,
             action,
             (mediafile.source),
-            mediafile.out_path(transcode_table:@transcode)
+            dest(mediafile)
         ]
       end
       debug "#{mediafile.type} == #{@transcode[mediafile.type]}"
-      true
     }
-    return unless check
-    err = false
-    begin
-      mediafile.copy transcode_table: @transcode
-    rescue => e
-      debug("mediafile.copy failed.  #{e}")
-      @failed << mediafile
-      err = true
-      raise
-    end
-    err
+    mediafile.copy transcode_table: @transcode
+    lock { mediafile.disposition == 'pending' ? @skipped += 1 : @copied += 1 }
+    true
+  rescue StandardError => e
+    # Record the failure and carry on with the other files; run lists
+    # every failure at the end.
+    record_failure(mediafile, e)
+    false
   end
 
-  def copy_check?(mediafile)
-    # if multi-threaded, need to lock before calling
-    @copies[mediafile.source_md5] <<
-      "#{mediafile.source} => #{mediafile.out_path(transcode_table:@transcode)}"
-    debug("md5 for #{mediafile.name} is #{mediafile.source_md5}")
-    # return true if this is the only one
-    debug("#{@copies[mediafile.source_md5]}")
-    ret = @copies[mediafile.source_md5].count == 1
-    unless ret
-      info("Same file with multiple names detected:\n\t" +
-           "#{@copies[mediafile.source_md5].join("\n\t")}")
+  def record_failure(mediafile, e)
+    error("Failed to copy #{mediafile.source}: #{e.class}")
+    debug("#{e.message}\n#{e.backtrace&.join("\n")}")
+    lock { @failed << [mediafile, e] }
+  end
+
+  def banner(msg)
+    puts
+    puts msg
+    puts "=" * msg.size
+  end
+
+  def report_duplicates
+    return if @duplicates.empty?
+    banner "*** Same file with multiple names detected ***"
+    @duplicates.each do |(fingerprint, _dest), group|
+      puts "#{fingerprint}:"
+      group.each { |mediafile| puts "    #{mediafile.source} => #{dest(group.first)}" }
     end
-    ret
+    puts
+  end
+
+  def report_collisions
+    return if @collisions.empty?
+    banner "*** Different files with the same destination, renamed ***"
+    @collisions.each_value do |c|
+      puts "#{c.path}:"
+      puts "    kept:    #{c.kept ? c.kept.source : '(the file already there, from another source)'}"
+      c.renamed.each { |mediafile| puts "    renamed: #{mediafile.source} => #{dest(mediafile)}" }
+    end
+    puts
+  end
+
+  def report_failures
+    return if @failed.empty?
+    puts "#{@failed.size} files failed to transfer:"
+    @failed.each do |mediafile, e|
+      puts "  #{mediafile.source}: #{e.message.lines.first&.strip}"
+    end
   end
 
 end
 end
-

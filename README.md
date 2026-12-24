@@ -29,6 +29,10 @@ Transcoding shells out to external programs, which must be on your `$PATH`:
 A warning is printed at startup if any of them are missing. Plain copying
 (`--copy`) needs none of them.
 
+`md5sum` and `head` are optional. When both are installed, the audio
+fingerprints of the source files are worked out in parallel, which is much
+faster on large libraries.
+
 ## music_cp
 
 ```sh
@@ -98,20 +102,42 @@ music_cp -f ~/Downloads/soundtrack --set-aa "Various Artists" -d ~/Music
 
 ### Behaviour notes
 
-- **Existing files are skipped.** If the destination file already exists it is
-  left untouched, so re-running against the same destination only copies new
-  files.
+- **Planned before copying.** Every source file's tags and audio fingerprint
+  are read first, on all threads, and every destination is decided before
+  anything is copied.
+  The same set of files always gives the same names, whatever the thread count
+  or the order the files are listed in.
+- **Audio fingerprints.** A source is identified by an MD5 of its audio data
+  only, not its tags, so retagging it (ReplayGain, cover art, MusicBrainz IDs,
+  fixing the genre) does not make it a new file. Nothing is decoded: FLAC
+  files store this MD5 in their header, and for WAV, M4A and MP3 only the
+  bytes holding the audio are hashed. A FLAC and a WAV of the same audio get
+  the same fingerprint. Files that can't be parsed fall back to an MD5 of the
+  whole file.
+- **Existing files are skipped.** Every output records its source's
+  fingerprint in a `MEDIAFILE_AUDIO_MD5` tag. If a file at the destination came
+  from the same audio it is left untouched, so re-running against the same
+  destination only copies new files. Outputs from older versions, which have
+  no such tag, are assumed to match.
+- **Different audio is never dropped.** When sources with different audio
+  would get the same name, one keeps the plain name and the others get `~` and
+  the first 8 hex digits of their fingerprint added, e.g.
+  `03-Intro~1a2b3c4d.mp3`. A file already
+  at the destination always keeps its name; a newcomer gets the suffix. These
+  renames are listed in a report at the end.
 - **Safe writes.** Each file is written to a hidden `.<name>.<ext>` temp file
   and renamed into place when finished, so an interrupted run never leaves a
   half-written track.
-- **Duplicate detection.** Source files are compared by MD5; identical files
-  under different names are copied once and listed in a report at the end.
+- **Duplicate detection.** Sources with the same audio that would be copied to
+  the same path are copied once and listed in a report at the end. The same
+  audio tagged for different places, such as a track on both an album and a
+  compilation, is copied to each.
 - **Tags and cover art.** Tags are carried over when transcoding. A comment
   noting the source path (and transcode time) is added. Cover art is embedded
   from a `cover.jpg` next to the source file, or from the source file's own
   embedded front cover, unless the destination already has one.
-- Files that fail to copy or transcode are listed at the end of the run, with
-  the decoder/encoder error output.
+- **Failures don't stop the run.** Files that can't be read, copied or
+  transcoded are listed at the end, and `music_cp` exits with status 1.
 
 ## Library usage
 
@@ -138,8 +164,20 @@ file.copy(transcode_table: { flac: :mp3 })
 ```sh
 bundle install
 bundle exec ruby -Ilib bin/music_cp --help
-rake            # runs rubocop (Lint, Bundler, Performance, Security)
+rake            # runs rubocop, then the tests
+rake rubocop    # runs rubocop (Lint, Bundler, Performance, Security)
+rake test       # runs the test suite
 rake build_gem  # builds mediafile-<version>.gem
+```
+
+The tests use Minitest and live in `test/`. They make their own short,
+tagged audio files at run time, so they need `ffmpeg`, `flac`, `lame` and
+`sox` on your `PATH`; without them the tests are skipped. To run one file or
+one test:
+
+```sh
+bundle exec ruby -Ilib -Itest test/test_music_cp.rb
+bundle exec ruby -Ilib -Itest test/test_music_cp.rb -n test_exclude_pattern
 ```
 
 ## License
