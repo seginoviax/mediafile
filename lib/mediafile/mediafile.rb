@@ -91,10 +91,7 @@ class MediaFile
     end
     # Warnings about the temp file are about the file it becomes.
     TagLibWarnings.describe(temp_dest, "#{destination} (from #{@source})") do
-      set_album_artist(temp_dest)
-      set_comment_and_title(temp_dest)
-      set_cover_art(temp_dest)
-      SourceTag.write(temp_dest, fingerprint)
+      tag_output(temp_dest)
     end
     FileUtils.mv temp_dest, destination
   ensure
@@ -311,40 +308,116 @@ class MediaFile
     ) << ".#{typ}"
   end
 
-  def has_cover_art?(file)
+  # Set every tag on an output in one TagLib open and one save: the album
+  # artist (with --set-aa), the comment and title, the front cover if it
+  # has none, and the source fingerprint. Opening a file for writing can be
+  # slow: on a FAT drive mounted with "flush" every close sleeps for a
+  # tenth of a second, and TagLib holds Ruby's interpreter lock meanwhile.
+  def tag_output(file)
     typ = file[/(\w+)$/].downcase.to_sym
-    debug("Checking if #{file} has clover art. (#{typ})")
+    debug("Tagging #{file} (#{typ})")
+    # Read the cover before opening the output, so that the source and the
+    # output are never open at once.
+    cover = get_cover_data
     case typ
-    when :m4a
-      TagLib::MP4::File.open(file) do |f|
-        return true if f.tag.item_map['covr']&.to_cover_art_list&.find do |p|
-          p.format == TagLib::MP4::CoverArt::JPEG
-        end
-      end
-    when :flac
-      debug("It does.")
-      TagLib::FLAC::File.open(file) do |f|
-        return true if f.picture_list.find do |p|
-          p.type == TagLib::FLAC::Picture::FrontCover
-        end
-      end
     when :mp3
       TagLib::MPEG::File.open(file) do |f|
-        tag = f.id3v2_tag
-        # Don't overwrite an existing album cover.
-        debug("Checking if the target mp3 file already has a cover.")
-        return true if tag && tag.frame_list('APIC')&.find do |p|
-          p.type == TagLib::ID3v2::AttachedPictureFrame::FrontCover
+        next unless output_valid?(f, file)
+        tag = f.id3v2_tag(true)
+        if @force_album_artist
+          # Replace the album artist the encoder or the source put there.
+          tag.remove_frames('TPE2')
+          frame = TagLib::ID3v2::TextIdentificationFrame.new('TPE2', TagLib::String::UTF8)
+          frame.text = @force_album_artist
+          tag.add_frame(frame)
         end
+        set_comment_and_title(tag)
+        add_id3v2_cover(tag, cover) if cover && !id3v2_front_cover?(tag)
+        SourceTag.set_id3v2(tag, fingerprint)
+        f.save(TagLib::MPEG::File::ID3v2)
       end
+    when :flac
+      TagLib::FLAC::File.open(file) do |f|
+        next unless output_valid?(f, file)
+        if @force_album_artist
+          xiph = f.xiph_comment(true)
+          ['ALBUMARTIST', 'ALBUM ARTIST', 'ALBUM_ARTIST'].each { |t| xiph.add_field(t, @force_album_artist) }
+        end
+        set_comment_and_title(f.tag)
+        add_flac_cover(f, cover) if cover && f.picture_list.none? { |p| p.type == TagLib::FLAC::Picture::FrontCover }
+        SourceTag.set_xiph(f.xiph_comment(true), fingerprint)
+        f.save
+      end
+    when :m4a
+      TagLib::MP4::File.open(file) do |f|
+        next unless output_valid?(f, file)
+        if @force_album_artist
+          f.tag.item_map.insert('aART', TagLib::MP4::Item.from_string_list([@force_album_artist]))
+        end
+        set_comment_and_title(f.tag)
+        add_mp4_cover(f.tag, cover) if cover && !mp4_jpeg_cover?(f.tag)
+        SourceTag.set_mp4(f.tag, fingerprint)
+        f.save
+      end
+    when :wav
+      TagLib::RIFF::WAV::File.open(file) do |f|
+        next unless output_valid?(f, file)
+        set_comment_and_title(f.tag)
+        error "Unsupported file type 'wav'.  Not adding cover art from '#{@cover}'." if cover
+        SourceTag.set_id3v2(f.id3v2_tag, fingerprint)
+        f.save
+      end
+    else
+      error "Unsupported file type '#{typ}'.  Not tagging '#{file}'."
     end
+  end
+
+  def output_valid?(taglib_file, path)
+    return true if !taglib_file.respond_to?(:valid?) || taglib_file.valid?
+    debug("TagLib cannot read #{path}; not tagging it.")
     false
   end
 
-  def set_cover_art(file)
-    debug("Checking for cover to apply to #{file}")
-    return if has_cover_art?(file)
-    write_cover_data(file, get_cover_data)
+  # The title is only set if the output has none.
+  def set_comment_and_title(tag)
+    return unless tag
+    tag.comment = @comment.to_s
+    tag.title = (@title || @name.tr('_', ' ')) if tag.title.to_s.empty?
+  end
+
+  def id3v2_front_cover?(tag)
+    tag.frame_list('APIC').any? { |p| p.type == TagLib::ID3v2::AttachedPictureFrame::FrontCover }
+  end
+
+  def add_id3v2_cover(tag, cover)
+    apic = TagLib::ID3v2::AttachedPictureFrame.new
+    apic.mime_type = 'image/jpeg'
+    apic.description = 'Cover'
+    apic.type = TagLib::ID3v2::AttachedPictureFrame::FrontCover
+    apic.picture = cover
+    tag.add_frame(apic)
+  end
+
+  def add_flac_cover(file, cover)
+    pic = TagLib::FLAC::Picture.new
+    pic.type = TagLib::FLAC::Picture::FrontCover
+    pic.mime_type = 'image/jpeg'
+    pic.description = 'Cover'
+    pic.width = 90
+    pic.height = 90
+    pic.data = cover
+    info("Adding cover art tag to #{file.name}.")
+    file.add_picture(pic)
+  end
+
+  def mp4_jpeg_cover?(tag)
+    !!tag.item_map['covr']&.to_cover_art_list&.find { |p| p.format == TagLib::MP4::CoverArt::JPEG }
+  end
+
+  # Replaces any covr item, as before.
+  def add_mp4_cover(tag, cover)
+    art = TagLib::MP4::CoverArt.new(TagLib::MP4::CoverArt::JPEG, cover)
+    tag.item_map.insert('covr', TagLib::MP4::Item.from_cover_art_list([art]))
   end
 
   def get_cover_data
@@ -377,108 +450,6 @@ class MediaFile
     else
       error "Unsupported file type '#{@type}'.  Not adding cover art from '#{@cover}' for '#{@source}'."
       false
-    end
-  end
-
-  def write_cover_data(file, cover_art)
-    return unless cover_art
-    typ = file[/(\w+)$/].downcase.to_sym
-    case typ
-    when :m4a
-      TagLib::MP4::File.open(file) do |f|
-        c = TagLib::MP4::CoverArt.new(TagLib::MP4::CoverArt::JPEG, cover_art)
-        item = TagLib::MP4::Item.from_cover_art_list([c])
-        f.tag.item_map.insert('covr', item)
-        f.save
-      end
-    when :flac
-      TagLib::FLAC::File.open(file) do |f|
-        pic = TagLib::FLAC::Picture.new
-        pic.type = TagLib::FLAC::Picture::FrontCover
-        pic.mime_type = 'image/jpeg'
-        pic.description = 'Cover'
-        pic.width = 90
-        pic.height = 90
-        pic.data = cover_art
-        info("Adding cover art tag to #{file}.")
-        f.add_picture(pic)
-        f.save
-      end
-    when :mp3
-      TagLib::MPEG::File.open(file) do |f|
-        tag = f.id3v2_tag
-        if tag
-          apic = TagLib::ID3v2::AttachedPictureFrame.new
-          apic.mime_type = 'image/jpeg'
-          apic.description = 'Cover'
-          apic.type = TagLib::ID3v2::AttachedPictureFrame::FrontCover
-          apic.picture = cover_art
-          tag.add_frame(apic)
-          f.save
-        end
-      end
-    else
-      error "Unsupported file type '#{typ}'.  Not adding cover art from '#{@cover}'."
-      false
-    end
-  end
-
-  def set_album_artist(file)
-    return unless @force_album_artist
-    typ = file[/(\w+)$/].downcase.to_sym
-    case typ
-    when :m4a
-      TagLib::MP4::File.open(file) do |f|
-        f.tag.item_map.insert("aART",
-                                   TagLib::MP4::Item.from_string_list([@force_album_artist]))
-        f.save
-      end
-    when :flac
-      TagLib::FLAC::File.open(file) do |f|
-        tag = f.xiph_comment
-        ['ALBUMARTIST', 'ALBUM ARTIST', 'ALBUM_ARTIST'].select do |t|
-          tag.add_field(t, @force_album_artist)
-        end
-        f.save
-      end
-    when :mp3
-      TagLib::MPEG::File.open(file) do |f|
-        tag = f.id3v2_tag
-        if tag
-          frame = TagLib::ID3v2::TextIdentificationFrame.new("TPE2", TagLib::String::UTF8)
-          frame.text = @force_album_artist
-          tag.add_frame(frame)
-          f.save
-        else
-          error("##########\nNo tag returned for #{@name}: #{@source}\n#############\n\n")
-        end
-      end
-    end
-  end
-
-  def set_comment_and_title(file)
-    debug "file is #{file}"
-    typ = file[/(\w+)$/].downcase.to_sym
-    klass,method = (typ == :mp3) ?
-                   [TagLib::MPEG::File, :id3v2_tag] :
-                   [TagLib::FileRef, :tag]
-
-    klass.send(:open, file) do |f|
-      tag = if (typ == :mp3)
-              f.send(method, true)
-            else
-              f.send(method)
-            end
-      return false unless tag
-      tag.comment = "#{@comment}"
-      tag.title = (@title || @name.tr('_',' ')) unless tag.title && tag.title != ""
-      if (typ == :mp3)
-        debug("saving tags as id3v2")
-        f.save(TagLib::MPEG::File::ID3v2)
-      else
-        debug("NOT saving tages as id3v2")
-        f.save
-      end
     end
   end
 

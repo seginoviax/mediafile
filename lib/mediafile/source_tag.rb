@@ -24,49 +24,30 @@ module MediaFile
       case type_of(file)
       when :mp3
         TagLib::MPEG::File.open(file) do |f|
-          write_id3v2(f.id3v2_tag(true), md5)
+          set_id3v2(f.id3v2_tag(true), md5)
           f.save(TagLib::MPEG::File::ID3v2)
         end
       when :wav
         TagLib::RIFF::WAV::File.open(file) do |f|
-          write_id3v2(f.id3v2_tag, md5)
+          set_id3v2(f.id3v2_tag, md5)
           f.save
         end
       when :flac
         TagLib::FLAC::File.open(file) do |f|
-          f.xiph_comment(true).add_field(KEY, md5, true)
+          set_xiph(f.xiph_comment(true), md5)
           f.save
         end
       when :m4a
         TagLib::MP4::File.open(file) do |f|
-          f.tag.item_map.insert(MP4_KEY, TagLib::MP4::Item.from_string_list([md5]))
+          set_mp4(f.tag, md5)
           f.save
         end
       end
     end
 
-    # The fingerprint recorded in file, or nil if there is none.
-    def read(file)
-      case type_of(file)
-      when :mp3
-        TagLib::MPEG::File.open(file) { |f| read_id3v2(f.id3v2_tag) }
-      when :wav
-        TagLib::RIFF::WAV::File.open(file) { |f| read_id3v2(f.id3v2_tag) }
-      when :flac
-        TagLib::FLAC::File.open(file) { |f| f.xiph_comment&.field_list_map&.dig(KEY)&.first }
-      when :m4a
-        TagLib::MP4::File.open(file) { |f| f.tag&.item_map&.[](MP4_KEY)&.to_string_list&.first }
-      end
-    end
-
-    # The source path in the comment of an output made before the tag
-    # existed, or nil.
-    def read_comment_source(file)
-      comment = TagLib::FileRef.open(file) { |f| f.null? ? nil : f.tag&.comment }
-      comment&.[](COMMENT_SOURCE, 1)
-    end
-
-    def write_id3v2(tag, md5)
+    # Set the tag on an open file's tag, replacing any there; the caller
+    # saves. For setting it along with other tags in one save.
+    def set_id3v2(tag, md5)
       tag.frame_list('TXXX').select { |f| f.description == KEY }.each { |f| tag.remove_frame(f) }
       frame = TagLib::ID3v2::UserTextIdentificationFrame.new(TagLib::String::UTF8)
       frame.description = KEY
@@ -74,8 +55,24 @@ module MediaFile
       tag.add_frame(frame)
     end
 
-    def read_id3v2(tag)
-      tag&.frame_list('TXXX')&.find { |f| f.description == KEY }&.field_list&.last
+    def set_xiph(xiph, md5)
+      xiph.add_field(KEY, md5, true)
+    end
+
+    def set_mp4(tag, md5)
+      tag.item_map.insert(MP4_KEY, TagLib::MP4::Item.from_string_list([md5]))
+    end
+
+    # The fingerprint recorded in file, or nil if there is none. Read
+    # without TagLib, read-only (see TagReader).
+    def read(file)
+      TagReader.read(file).audio_md5
+    end
+
+    # The source path in the comment of an output made before the tag
+    # existed, or nil.
+    def read_comment_source(file)
+      TagReader.read(file).comment_source
     end
   end
 end

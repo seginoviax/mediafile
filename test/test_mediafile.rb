@@ -195,6 +195,17 @@ class TestMediaFileCopy < MediaFileTest
     assert_equal 'Forced', mp3_frame(out, 'TPE2')
   end
 
+  # The forced album artist replaces the source's, rather than being added
+  # alongside it, whatever the output format.
+  def test_force_album_artist_replaces_the_album_artist
+    [['tagged.flac', { flac: :mp3 }], ['tagged.mp3', {}], ['tagged.flac', {}], ['tagged.m4a', {}]].each do |name, table|
+      mf = media(fixture(name), force_album_artist: 'Forced')
+      quietly { mf.copy(transcode_table: table) }
+      out = mf.out_path(transcode_table: table)
+      assert_equal ['Forced'], album_artists(out), "#{name} #{table}"
+    end
+  end
+
   def test_existing_destination_is_not_overwritten
     mf = media(fixture('tagged.flac'))
     out = mf.out_path
@@ -216,6 +227,47 @@ class TestMediaFileCopy < MediaFileTest
     mf = media(fixture('tagged.flac'))
     quietly { mf.copy(transcode_table: { flac: :mp3 }) }
     assert_empty(all_files.select { |f| File.basename(f).start_with?('.') })
+  end
+
+  # Opening a file for writing is slow on some drives, so every tag goes
+  # on in one TagLib open of the output.
+  def test_each_output_is_opened_by_taglib_once
+    opens = Hash.new(0)
+    counter = Module.new do
+      define_method(:capture) do |path, &blk|
+        opens[path] += 1
+        super(path, &blk)
+      end
+    end
+    MediaFile::TagLibWarnings.singleton_class.prepend(counter)
+    cases = [['tagged.flac', { flac: :mp3 }, 'Forced'], ['tagged.flac', {}, 'Forced'], ['tagged.m4a', {}, nil],
+             [File.join(fixture_dir('with_folder_cover'), 'song.flac'), {}, nil], ['plain.wav', { wav: :mp3 }, nil],
+             ['plain.wav', {}, nil]]
+    cases.each_with_index do |(name, table, aa), i|
+      src = File.absolute_path?(name) ? name : fixture(name)
+      mf = MediaFile::MediaFile.new(src, base_dir: File.join(@dest, i.to_s), force_album_artist: aa)
+      opens.clear
+      quietly { mf.copy(transcode_table: table) }
+      outputs = opens.reject { |path, _| path == src || path.start_with?(File.dirname(src)) }
+      assert_equal [1], outputs.values, "#{name} #{table}: #{outputs}"
+    end
+  ensure
+    # A prepended module cannot be removed; make it pass through.
+    counter&.send(:define_method, :capture) { |path, &blk| super(path, &blk) }
+  end
+
+  def album_artists(file)
+    case file
+    when /\.mp3$/
+      TagLib::MPEG::File.open(file) { |f| f.id3v2_tag.frame_list('TPE2').map(&:to_s) }
+    when /\.flac$/
+      TagLib::FLAC::File.open(file) do |f|
+        map = f.xiph_comment.field_list_map
+        %w[ALBUMARTIST ALBUM\ ARTIST ALBUM_ARTIST].flat_map { |k| map[k] || [] }.uniq
+      end
+    when /\.m4a$/
+      TagLib::MP4::File.open(file) { |f| f.tag.item_map['aART'].to_string_list }
+    end
   end
 
   def test_wav_cover_notice_only_shows_when_verbose

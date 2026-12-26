@@ -187,10 +187,12 @@ class BulkMediaCopy
 
   # What made the file already at path: [:md5, fingerprint] from its tag,
   # [:source, path] from the comment of older outputs, or :unknown.
+  # Read-only and without TagLib, so many files can be checked at once
+  # (see TagReader).
   def existing_source(path)
-    md5 = SourceTag.read(path)
-    return [:md5, md5] if md5
-    source = SourceTag.read_comment_source(path)
+    tags = TagReader.read(path)
+    return [:md5, tags.audio_md5] if tags.audio_md5
+    source = tags.comment_source
     source ? [:source, source] : :unknown
   rescue StandardError => e
     debug("Could not read tags from #{path}: #{e}")

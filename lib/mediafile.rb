@@ -29,6 +29,7 @@ module MediaFile
   autoload :BulkMediaCopy,  'mediafile/bulkmediacopy.rb'
   autoload :SourceTag,      'mediafile/source_tag.rb'
   autoload :Fingerprint,    'mediafile/fingerprint.rb'
+  autoload :TagReader,      'mediafile/tag_reader.rb'
 
   missing = %i{ sox flac ffmpeg lame }.select do |cmd|
     !find_executable("#{cmd}")
