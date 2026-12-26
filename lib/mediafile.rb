@@ -1,12 +1,13 @@
-#!/usr/bin/env ruby
 # vim:et sw=2 ts=2
 
 require 'fileutils'
 require 'mkmf'
 require 'digest/md5'
+require 'openssl'
 require 'timeout'
 require 'taglib'
-require 'set'
+require 'monitor'
+require 'tempfile'
 require 'mediafile/version'
 
 module MakeMakefile::Logging
@@ -21,10 +22,14 @@ class Numeric
   end
 end
 
+# This is the MediaFile module.
 module MediaFile
 
   autoload :MediaFile,      'mediafile/mediafile.rb'
   autoload :BulkMediaCopy,  'mediafile/bulkmediacopy.rb'
+  autoload :SourceTag,      'mediafile/source_tag.rb'
+  autoload :Fingerprint,    'mediafile/fingerprint.rb'
+  autoload :TagReader,      'mediafile/tag_reader.rb'
 
   missing = %i{ sox flac ffmpeg lame }.select do |cmd|
     !find_executable("#{cmd}")
@@ -34,28 +39,17 @@ module MediaFile
          "Transcoding may not work in all cases."
   end
 
+  # Optional. A separate process per file lets checksums run in parallel;
+  # Ruby's own MD5 holds the interpreter lock, so threads do not help it.
+  MD5SUM = find_executable('md5sum')
+  HEAD = find_executable('head')
+
+  # One reentrant lock shared by every MediaFile and BulkMediaCopy, so
+  # output and shared state stay consistent when copying with threads.
+  # TagLib calls take it too (see TagLibWarnings).
+  LOCK = Monitor.new
+
   private
-
-  @@thread_count = nil
-  @@mutex = nil
-  @@initialized = false
-  @@transfers = Set.new
-
-  def check_transfer(path)
-    lock {
-      @@transfers.add? path
-    }
-  end
-
-  def initialize_threads(count = 1)
-    return if @@initialized
-    @@thread_count = count
-    if @@thread_count > 1
-      require 'thread'
-      @@mutex = Mutex.new
-    end
-    @@initialized = true
-  end
 
   def safe_print(message = '')
     lock {
@@ -63,19 +57,8 @@ module MediaFile
     }
   end
 
-  def cleanup
-    @@mutex = nil
-    true
-  end
-
-  def lock
-    if @@mutex && !@@mutex.owned?
-      @@mutex.synchronize do
-        yield
-      end
-    else
-      yield
-    end
+  def lock(&)
+    LOCK.synchronize(&)
   end
 
   def debug(msg = '')
@@ -91,3 +74,5 @@ module MediaFile
   end
 
 end
+
+require 'mediafile/taglib_warnings'

@@ -5,6 +5,7 @@
 require 'optparse'
 require 'mediafile'
 require 'English'
+require 'etc'
 
 def die(msg)
   abort "#{$PROGRAM_NAME}: #{msg}"
@@ -21,7 +22,8 @@ dest = '.'
 verbose = false
 debug = false
 progress = true
-count = `grep -c '^processor' /proc/cpuinfo`.strip.to_i / 2 | 1
+reserved = (Etc.nprocessors / 4).clamp(1, 4)
+count = [Etc.nprocessors - reserved, 1].max
 transcode = { flac: :mp3, wav: :mp3 }
 exclude_patterns = []
 album_artist = nil
@@ -98,12 +100,10 @@ opts = OptionParser.new do |opt|
   begin
     opt.parse!
     if kill && me
-      raise OptionParser::InvalidOption.new(
-        '--copy and --transcode are conflicting'
-      ), 'Argument Eror'
+      raise OptionParser::InvalidOption, '--copy and --transcode are conflicting'
     end
-  rescue OptionParser::InvalidOption
-    warn "#{PROGNAME}: #{$ERROR_INFO}"
+  rescue OptionParser::ParseError
+    warn "#{$PROGRAM_NAME}: #{$ERROR_INFO}"
     die opt
   end
 end
@@ -136,7 +136,7 @@ if exclude_patterns.any?
       m = pat.match(is_a_regexp)
       raise "Bag pattern: '#{pat}'" unless m
       Regexp.new(*m.captures)
-    end.compact
+    end
   )
   puts "Using exclude pattern: #{pattern}" if verbose
   files.delete_if { |el| pattern.match el }
@@ -155,7 +155,7 @@ puts 'The following transcode table will be used:'
 puts transcode.any? ? transcode : 'none'
 puts 'Do you wish to proceed? (Y/n)'
 y = yes || gets
-if y =~ /n/i
+if /n/i.match?(y)
   puts 'User cancel.'
   exit
 end
@@ -170,6 +170,9 @@ copier = MediaFile::BulkMediaCopy.new(
   album_artist: album_artist
 )
 
-copier.run count
-
-puts 'Complete.'
+if copier.run(count)
+  puts 'Complete.'
+else
+  puts 'Complete, with errors.'
+  exit 1
+end

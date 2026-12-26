@@ -8,3 +8,9 @@ tmp/
 # built gems
 pkg/
 *.gem
+
+# bundler config
+.bundle/
+
+# lock files
+*.lock
